@@ -1,0 +1,7 @@
+langchain
+langchain-ollama
+pydantic
+python-dotenv
+tavily-python
+httpx
+pytest
