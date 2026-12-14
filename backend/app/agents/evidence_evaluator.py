@@ -18,7 +18,10 @@ class EvidenceEvaluatorAgent:
 
     def __init__(self):
 
-        # Initialize Ollama.
+        # =============================================
+        # INITIALIZE OLLAMA
+        # =============================================
+
         self.llm = ChatOllama(
             model=OLLAMA_MODEL,
             base_url=OLLAMA_BASE_URL,
@@ -32,9 +35,9 @@ class EvidenceEvaluatorAgent:
             method="json_schema",
         )
 
-        # -----------------------------------------
+        # =============================================
         # STAGE 1: BATCH EVALUATION PROMPT
-        # -----------------------------------------
+        # =============================================
 
         self.prompt = ChatPromptTemplate.from_messages([
             (
@@ -95,9 +98,9 @@ exact source_id and evidence_id values.
 
         self.chain = self.prompt | self.structured_llm
 
-        # -----------------------------------------
+        # =============================================
         # STAGE 2: GLOBAL SYNTHESIS PROMPT
-        # -----------------------------------------
+        # =============================================
 
         self.synthesis_prompt = ChatPromptTemplate.from_messages([
             (
@@ -133,6 +136,26 @@ RULES:
     Reassess them using the supplied evidence catalog.
 15. Only reference evidence IDs present in the catalog.
 
+IMPORTANT REFERENCE FORMAT:
+
+Every evidence reference contains two separate fields:
+
+- source_id: the exact source identifier.
+- evidence_id: the exact evidence identifier.
+
+Example:
+
+{{
+    "source_id": "abc123",
+    "evidence_id": "abc123_evidence_1"
+}}
+
+Never put an evidence_id inside the source_id field.
+
+Never put a source_id inside the evidence_id field.
+
+Copy both values exactly from the verified evidence catalog.
+
 Evidence strength:
 
 HIGH:
@@ -163,12 +186,101 @@ Verified evidence catalog:
 
 Compare all batches and produce the final global
 evidence evaluation.
+
+Use ONLY exact source_id and evidence_id pairs
+from the verified evidence catalog.
                 """,
             ),
         ])
 
         self.synthesis_chain = (
             self.synthesis_prompt | self.structured_llm
+        )
+
+        # =============================================
+        # STAGE 3: INVALID REFERENCE REPAIR PROMPT
+        # =============================================
+
+        self.repair_prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                """
+You are repairing an invalid evidence evaluation report.
+
+Your task is to correct invalid references.
+
+STRICT RULES:
+
+1. Use ONLY the exact source_id and evidence_id
+   pairs supplied in the allowed reference list.
+
+2. Never invent or modify IDs.
+
+3. source_id must be copied exactly from the list.
+
+4. evidence_id must be copied exactly from the list.
+
+5. Every evidence reference must be a valid pair.
+
+6. Source limitations must use only allowed source IDs.
+
+7. Preserve the original analysis and conclusions
+   wherever possible.
+
+8. Remove unsupported claims if they cannot be
+   connected to valid evidence.
+
+9. Never fabricate evidence.
+
+10. Never use an evidence_id as a source_id.
+
+11. Never use a source_id as an evidence_id.
+
+12. Do not create new references.
+
+REFERENCE FORMAT:
+
+{{
+    "source_id": "exact_source_id",
+    "evidence_id": "exact_evidence_id"
+}}
+
+The source_id and evidence_id must come from
+the SAME allowed reference pair.
+
+If a reference cannot be repaired confidently,
+remove the unsupported claim or contradiction.
+
+Return a corrected structured EvidenceReport.
+                """,
+            ),
+            (
+                "human",
+                """
+Research topic:
+{topic}
+
+Allowed reference pairs:
+{allowed_references}
+
+Allowed source IDs:
+{allowed_source_ids}
+
+Validation error:
+{validation_error}
+
+Invalid report:
+{invalid_report}
+
+Repair the report without inventing evidence.
+
+Return only the corrected structured report.
+                """,
+            ),
+        ])
+
+        self.repair_chain = (
+            self.repair_prompt | self.structured_llm
         )
 
     # =============================================
@@ -474,6 +586,10 @@ evidence evaluation.
         # Invoke global synthesis
         # -----------------------------------------
 
+        print(
+            "\nGenerating global evidence synthesis..."
+        )
+
         response = self.synthesis_chain.invoke({
             "topic": topic,
 
@@ -492,9 +608,82 @@ evidence evaluation.
         # Validate final report
         # -----------------------------------------
 
-        self.validate_report(
-            response,
-            all_sources,
-        )
+        try:
+
+            self.validate_report(
+                response,
+                all_sources,
+            )
+
+        except ValueError as error:
+
+            print(
+                "\nInvalid references detected in global synthesis."
+            )
+
+            print(
+                f"Validation error: {error}"
+            )
+
+            print(
+                "\nAttempting one controlled repair..."
+            )
+
+            # Only verified reference pairs are allowed.
+            allowed_references = [
+                {
+                    "source_id": item["source_id"],
+                    "evidence_id": item["evidence_id"],
+                }
+                for item in evidence_catalog
+            ]
+
+            # Source limitations may reference any original source.
+            allowed_source_ids = [
+                source.source_id
+                for source in all_sources
+            ]
+
+            repaired_response = self.repair_chain.invoke({
+                "topic": topic,
+
+                "allowed_references": json.dumps(
+                    allowed_references,
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+
+                "allowed_source_ids": json.dumps(
+                    allowed_source_ids,
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+
+                "validation_error": str(error),
+
+                "invalid_report": response.model_dump_json(
+                    indent=2
+                ),
+            })
+
+            # -------------------------------------
+            # Validate repaired report again
+            # -------------------------------------
+
+            self.validate_report(
+                repaired_response,
+                all_sources,
+            )
+
+            response = repaired_response
+
+            print(
+                "\nGlobal synthesis references "
+                "repaired successfully."
+            )
+
+        # -----------------------------------------
+        # Return validated final report
+        # -----------------------------------------
 
         return response
