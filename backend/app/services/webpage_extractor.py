@@ -1,16 +1,19 @@
 
 import ipaddress
 import socket
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
-from urllib.parse import urlsplit
 
 
 class WebpageExtractor:
-
     MAX_CONTENT_LENGTH = 15000
+    MAX_RESPONSE_BYTES = 2_000_000
+    MAX_REDIRECTS = 5
     TIMEOUT = 20
+
+    REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 
     HEADERS = {
         "User-Agent": (
@@ -21,9 +24,7 @@ class WebpageExtractor:
 
     @staticmethod
     def validate_url(url: str) -> None:
-        """
-        Reject unsupported URLs and private network destinations.
-        """
+        """Allow only HTTP(S) URLs pointing to public IP addresses."""
 
         parsed = urlsplit(url)
 
@@ -39,9 +40,7 @@ class WebpageExtractor:
         hostname = parsed.hostname
 
         try:
-            addresses = {
-                ipaddress.ip_address(hostname)
-            }
+            addresses = {ipaddress.ip_address(hostname)}
         except ValueError:
             try:
                 records = socket.getaddrinfo(
@@ -49,12 +48,10 @@ class WebpageExtractor:
                     None,
                     type=socket.SOCK_STREAM
                 )
-
                 addresses = {
                     ipaddress.ip_address(record[4][0])
                     for record in records
                 }
-
             except socket.gaierror as error:
                 raise ValueError(
                     f"Could not resolve hostname: {hostname}"
@@ -72,9 +69,7 @@ class WebpageExtractor:
 
     @staticmethod
     def extract_text(html: str) -> str:
-        """
-        Extract readable text from HTML.
-        """
+        """Extract readable text from HTML."""
 
         soup = BeautifulSoup(html, "lxml")
 
@@ -104,41 +99,69 @@ class WebpageExtractor:
                 strip=True
             )
         else:
-            content = soup.body.get_text(
-                separator=" ",
-                strip=True
-            ) if soup.body else soup.get_text(
-                separator=" ",
-                strip=True
+            content = (
+                soup.body.get_text(separator=" ", strip=True)
+                if soup.body
+                else soup.get_text(separator=" ", strip=True)
             )
 
-        text = f"{title}\n\n{content}"
+        return " ".join(f"{title} {content}".split())
 
-        return " ".join(text.split())
+    def _get_response(
+        self,
+        client: httpx.Client,
+        initial_url: str
+    ) -> httpx.Response:
+        """Follow redirects only after validating each destination."""
+
+        current_url = initial_url
+        visited_urls = set()
+
+        for redirect_count in range(self.MAX_REDIRECTS + 1):
+            self.validate_url(current_url)
+
+            if current_url in visited_urls:
+                raise ValueError("Redirect loop detected.")
+
+            visited_urls.add(current_url)
+
+            response = client.get(
+                current_url,
+                follow_redirects=False
+            )
+
+            if response.status_code not in self.REDIRECT_STATUSES:
+                return response
+
+            location = response.headers.get("location")
+
+            if not location:
+                raise ValueError(
+                    "Redirect response did not provide a Location header."
+                )
+
+            if redirect_count >= self.MAX_REDIRECTS:
+                raise ValueError("Maximum redirect limit exceeded.")
+
+            next_url = urljoin(current_url, location)
+
+            # The next iteration validates this destination
+            # before making another HTTP request.
+            current_url = next_url
+
+        raise ValueError("Maximum redirect limit exceeded.")
 
     def fetch(self, url: str) -> str:
-        """
-        Fetch a webpage and return its readable text.
-        """
+        """Fetch a webpage and return its readable text."""
 
         self.validate_url(url)
 
-        # Redirects are deliberately disabled in this initial version.
-        # Redirect destinations must be validated before following them.
         with httpx.Client(
             timeout=self.TIMEOUT,
             headers=self.HEADERS,
             follow_redirects=False
         ) as client:
-
-            response = client.get(url)
-
-            if response.is_redirect:
-                raise ValueError(
-                    "Redirect encountered. "
-                    "Redirects are not followed in this version."
-                )
-
+            response = self._get_response(client, url)
             response.raise_for_status()
 
             content_type = response.headers.get(
@@ -151,10 +174,8 @@ class WebpageExtractor:
                     "The URL does not return an HTML webpage."
                 )
 
-            if len(response.content) > 2_000_000:
-                raise ValueError(
-                    "Webpage is too large to process."
-                )
+            if len(response.content) > self.MAX_RESPONSE_BYTES:
+                raise ValueError("Webpage is too large to process.")
 
             html = response.text
 

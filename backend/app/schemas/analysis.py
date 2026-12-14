@@ -74,16 +74,22 @@ class SourceAnalysis(BaseModel):
         return score
 
 
+
 class AnalyzedSource(BaseModel):
 
     source_id: str
-
     title: str
-
     url: str
-
     domain: str
 
     extracted_content: str
 
     analysis: SourceAnalysis
+
+    retrieval_status: str = "success"
+
+    content_origin: str = "direct_extraction"
+
+    quote_validation_status: str = "none"
+
+    warnings: list[str] = Field(default_factory=list)
